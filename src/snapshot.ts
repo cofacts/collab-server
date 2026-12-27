@@ -5,7 +5,13 @@ import 'dotenv/config';
 
 export class Snapshot implements Extension {
   async onDisconnect(data: onDisconnectPayload) {
-    addVersion(data.document);
+    // Hocuspocus stores the ydoc after this hook, so wait for the version to be
+    // written. Otherwise the two updates conflict and one of them is lost.
+    try {
+      await addVersion(data);
+    } catch (e) {
+      console.error('[snapshot]', e);
+    }
   }
 }
 
@@ -18,9 +24,9 @@ const db = new Client(elasticsearchOpts);
 /**
  * Add a snapshot for current doc
  * ref: https://github.com/yjs/yjs-demos/blob/d8e33e619d6f2da0fae0c6a361286e6901635a9b/prosemirror-versions/prosemirror-versions.js#L26
- * @param {Document} doc
  */
-export const addVersion = async (doc: Document) => {
+export const addVersion = async (data: onDisconnectPayload) => {
+  const doc = data.document;
   const versions: { createdAt: string; snapshot: string }[] = await getVersion(
     doc
   );
@@ -36,9 +42,53 @@ export const addVersion = async (doc: Document) => {
       : Y.decodeSnapshot(Buffer.from(prevVersion.snapshot, 'base64'));
   const snapshot = Y.snapshot(doc);
 
-  if (!equalSnapshots(doc, prevSnapshot, snapshot)) {
-    pushVersion(doc.name, new Date().toISOString(), Y.encodeSnapshot(snapshot));
+  let hasChanged: boolean;
+  try {
+    hasChanged = !equalSnapshots(doc, prevSnapshot, snapshot);
+  } catch (e) {
+    // The last version can't be rendered from this document, because another
+    // program replaced the stored ydoc while the editor was open. Save a version
+    // only if this document has replaced it in turn, or is about to. Otherwise
+    // the version would not match the stored ydoc.
+    console.error('[snapshot]', e);
+    hasChanged = await isStored(data, snapshot);
   }
+
+  if (hasChanged) {
+    await pushVersion(
+      doc,
+      new Date().toISOString(),
+      Y.encodeSnapshot(snapshot),
+      hasPendingStore(data)
+    );
+  }
+};
+
+/** @returns whether Hocuspocus is storing the document, or is about to */
+const hasPendingStore = ({ instance, documentName }: onDisconnectPayload) => {
+  const storeId = `onStoreDocument-${documentName}`;
+  return (
+    instance.debouncer.isDebounced(storeId) ||
+    instance.debouncer.isCurrentlyExecuting(storeId)
+  );
+};
+
+/**
+ * @returns whether the stored ydoc is the document in memory, or will be as soon
+ *   as the pending store is done
+ */
+const isStored = async (data: onDisconnectPayload, snapshot: Y.Snapshot) => {
+  if (hasPendingStore(data)) return true;
+
+  const { _source } = await db.get<{ ydoc: string }>({
+    index: 'ydocs',
+    id: data.documentName,
+    _source_includes: ['ydoc'],
+  });
+  return Y.snapshotContainsUpdate(
+    snapshot,
+    Buffer.from(_source.ydoc, 'base64')
+  );
 };
 
 export const equalSnapshots = (
@@ -70,20 +120,19 @@ export const getVersion = async (
 
     return result?._source?.versions || [];
   } catch (e) {
-    /* istanbul ignore next */
-    if (!e?.meta) {
-      console.error('[snapshot]', e);
-    } else if (e.meta.statusCode !== 404) {
-      console.error('[snapshot]', JSON.stringify(e));
-    }
-    return [];
+    if (e?.meta?.statusCode === 404) return [];
+
+    // Don't report a failed read as "no versions": everything in the document
+    // would count as new.
+    throw e;
   }
 };
 
 export const pushVersion = async (
-  docName: string,
+  doc: Document,
   createdAt: string,
-  snapshot: Uint8Array
+  snapshot: Uint8Array,
+  createIfMissing = false
 ) => {
   try {
     const s = Buffer.from(snapshot).toString('base64');
@@ -94,13 +143,24 @@ export const pushVersion = async (
     };
     await db.update({
       index: 'ydocs',
-      id: docName,
+      id: doc.name,
+      // The ydoc is stored in the same record
+      retry_on_conflict: 3,
       script: {
         source: `
             if(ctx._source.versions == null) {
               ctx._source.versions = [];
             }
-            ctx._source.versions.add(params.version);
+            // People who leave together would each add the same version
+            int count = ctx._source.versions.size();
+            if(
+              count > 0 &&
+              ctx._source.versions[count - 1].snapshot == params.version.snapshot
+            ) {
+              ctx.op = 'none';
+            } else {
+              ctx._source.versions.add(params.version);
+            }
           `,
         params: {
           // elasticsearch stores binary as a Base64 encoded string
@@ -109,6 +169,14 @@ export const pushVersion = async (
         },
         lang: 'painless',
       },
+      // The first version is written before the ydoc is. If nothing is about to
+      // be stored, the record was deleted on purpose and must stay deleted.
+      ...(createIfMissing && {
+        upsert: {
+          ydoc: Buffer.from(Y.encodeStateAsUpdate(doc)).toString('base64'),
+          versions: [version],
+        },
+      }),
       refresh: true,
     });
   } catch (e) {

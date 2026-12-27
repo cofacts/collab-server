@@ -28,10 +28,13 @@ export class Elasticsearch extends Database {
         return Buffer.from(data, 'base64');
       } catch (e) {
         // console.log(JSON.stringify(e));
-        if (e?.meta?.statusCode !== 404) {
-          console.error('[db]', e);
-        }
-        return null;
+        if (e?.meta?.statusCode === 404) return null;
+
+        // Don't report a failed read as an empty document: the client would edit
+        // the empty document, and storing it would erase the existing content.
+        // Hocuspocus refuses the connection when this throws.
+        console.error('[db]', e);
+        throw e;
       }
     },
     store: async ({ documentName, state }) => {
@@ -41,6 +44,8 @@ export class Elasticsearch extends Database {
         await this.db?.update({
           index: this.dbIndex,
           id: documentName,
+          // The Snapshot extension updates the same record
+          retry_on_conflict: 3,
           doc: {
             // elasticsearch stores binary as a Base64 encoded string
             // https://www.elastic.co/guide/en/elasticsearch/reference/current/binary.html
