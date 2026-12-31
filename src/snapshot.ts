@@ -36,20 +36,20 @@ export const addVersion = async (data: onDisconnectPayload) => {
     snapshot: string;
   } = versions.length === 0 ? null : versions[versions.length - 1];
   console.log(prevVersion);
-  const prevSnapshot =
-    prevVersion === null
-      ? Y.emptySnapshot
-      : Y.decodeSnapshot(Buffer.from(prevVersion.snapshot, 'base64'));
   const snapshot = Y.snapshot(doc);
 
   let hasChanged: boolean;
   try {
+    const prevSnapshot =
+      prevVersion === null
+        ? Y.emptySnapshot
+        : Y.decodeSnapshot(Buffer.from(prevVersion.snapshot, 'base64'));
     hasChanged = !equalSnapshots(doc, prevSnapshot, snapshot);
   } catch (e) {
-    // The last version can't be rendered from this document, because another
-    // program replaced the stored ydoc while the editor was open. Save a version
-    // only if this document has replaced it in turn, or is about to. Otherwise
-    // the version would not match the stored ydoc.
+    // The last version is broken, or can't be rendered from this document because
+    // another program replaced the stored ydoc while the editor was open. Save a
+    // version only if this document is the one that is stored, or is about to be.
+    // Otherwise the version could not be rendered from the stored ydoc.
     console.error('[snapshot]', e);
     hasChanged = await isStored(data, snapshot);
   }
@@ -85,10 +85,11 @@ const isStored = async (data: onDisconnectPayload, snapshot: Y.Snapshot) => {
     id: data.documentName,
     _source_includes: ['ydoc'],
   });
-  return Y.snapshotContainsUpdate(
-    snapshot,
-    Buffer.from(_source.ydoc, 'base64')
-  );
+  const storedDoc = new Y.Doc({ gc: false });
+  Y.applyUpdate(storedDoc, Buffer.from(_source.ydoc, 'base64'));
+
+  // Neither may have edits that the other doesn't
+  return Y.equalSnapshots(Y.snapshot(storedDoc), snapshot);
 };
 
 export const equalSnapshots = (

@@ -72,6 +72,19 @@ describe('Snapshot extension', () => {
     provider.disconnect();
   };
 
+  /** For calling addVersion() when no store is pending */
+  const createDisconnectData = (document: Document) =>
+    ({
+      instance: {
+        debouncer: {
+          isDebounced: () => false,
+          isCurrentlyExecuting: () => false,
+        },
+      },
+      document,
+      documentName: id,
+    } as unknown as onDisconnectPayload);
+
   beforeEach(removeRecord);
 
   afterEach(async () => {
@@ -216,7 +229,7 @@ describe('Snapshot extension', () => {
     expect(await db.exists({ index, id })).toBe(false);
   });
 
-  it('keeps running and stores the ydoc when the last version is broken', async () => {
+  it('saves a readable version after a broken one, and stores the ydoc', async () => {
     const consoleError = jest.spyOn(console, 'error').mockImplementation();
     const server = await startServer();
     const provider = await syncedNewHocuspocusProvider(server, { name: id });
@@ -231,8 +244,36 @@ describe('Snapshot extension', () => {
 
     expect(consoleError).toHaveBeenCalledWith('[snapshot]', expect.any(Error));
     const record = await getRecord();
-    expect(record.versions).toEqual(versions);
-    expect(record.ydoc).toBeTruthy();
+    expect(record.versions).toHaveLength(2);
+    expect(record.versions[0]).toEqual(versions[0]);
+    expect(renderVersion(record, record.versions[1])).toBe('foo');
+  });
+
+  it('does not save a version whose edits are missing from the stored ydoc', async () => {
+    jest.spyOn(console, 'error').mockImplementation();
+    const document = new Document(id, { gc: false });
+    const data = createDisconnectData(document);
+    // Cannot be rendered from the document, so the stored ydoc is checked
+    const { versions } = createRecord(createDocWithText('AI transcript'));
+
+    const emptyYdoc = createRecord(document).ydoc;
+    type(document, 'foo');
+    await saveRecord({ ydoc: emptyYdoc, versions });
+    await addVersion(data);
+    expect((await getRecord()).versions).toEqual(versions);
+
+    const { ydoc } = createRecord(document);
+    type(document, 'bar');
+    await saveRecord({ ydoc, versions });
+    await addVersion(data);
+    expect((await getRecord()).versions).toEqual(versions);
+
+    // Saves the version once the edits are stored
+    await saveRecord({ ydoc: createRecord(document).ydoc, versions });
+    await addVersion(data);
+    const record = await getRecord();
+    expect(record.versions).toHaveLength(2);
+    expect(renderVersion(record, record.versions[1])).toBe('foobar');
   });
 
   it('saves one version when people leave at the same time', async () => {
@@ -240,17 +281,7 @@ describe('Snapshot extension', () => {
     type(document, 'foo');
     await saveRecord({ ydoc: createRecord(document).ydoc });
 
-    const instance = {
-      debouncer: {
-        isDebounced: () => false,
-        isCurrentlyExecuting: () => false,
-      },
-    };
-    const data = {
-      instance,
-      document,
-      documentName: id,
-    } as unknown as onDisconnectPayload;
+    const data = createDisconnectData(document);
     await Promise.all([addVersion(data), addVersion(data)]);
 
     expect((await getRecord()).versions).toHaveLength(1);
