@@ -1,10 +1,12 @@
 import {
   newHocuspocus,
+  newHocuspocusProvider,
   syncedNewHocuspocusProvider,
   delayForMs,
 } from 'test/utils';
 import { Elasticsearch } from '../elasticsearch';
-import { type ClientOptions } from '@elastic/elasticsearch';
+import { Client, type ClientOptions } from '@elastic/elasticsearch';
+import { type HocuspocusProvider } from '@hocuspocus/provider';
 
 describe('elasticsearch extension', () => {
   const elasticsearchOpts: ClientOptions = {
@@ -60,26 +62,59 @@ describe('elasticsearch extension', () => {
     await server.destroy();
   });
 
-  it('logs error', async () => {
-    jest.spyOn(global.console, 'error');
-    const server = await newHocuspocus({
-      yDocOptions: { gc: false, gcFilter: () => true },
-      port: 0,
-
-      extensions: [
-        new Elasticsearch({
-          elasticsearchOpts: {
-            node: 'https://wrong-url/',
-          },
-        }),
-      ],
+  it('refuses the connection and keeps the stored ydoc when reading fails', async () => {
+    const documentName = 'read-failure-test';
+    const db = new Client(elasticsearchOpts);
+    await db.index({
+      index: 'ydocs',
+      id: documentName,
+      document: { ydoc: 'stored-ydoc' },
+      refresh: true,
     });
-    const provider = await syncedNewHocuspocusProvider(server);
-    expect(console.error).toHaveBeenCalled();
+    const consoleError = jest.spyOn(console, 'error').mockImplementation();
+
+    const extension = new Elasticsearch({
+      elasticsearchOpts,
+      fetchTimeoutMs: 300,
+      fetchRetryDelayMs: 100,
+    });
+    const server = await newHocuspocus({ extensions: [extension] });
+    const readError = Object.assign(new Error('Service Unavailable'), {
+      meta: { statusCode: 503 },
+    });
+    jest.spyOn(extension.db, 'get').mockRejectedValue(readError);
+
+    const onSynced = jest.fn();
+    const provider = await new Promise<HocuspocusProvider>((resolve) => {
+      const provider = newHocuspocusProvider(server, {
+        name: documentName,
+        onSynced: () => {
+          onSynced();
+          resolve(provider);
+        },
+        onAuthenticationFailed: () => resolve(provider),
+      });
+      // rumors-site writes to the ydoc as soon as the editor opens
+      provider.document.getMap('users').set('user', 'mapping');
+    });
     provider.configuration.websocketProvider.disconnect();
     provider.disconnect();
-
-    // Note: console.error will be called again because onStoreDocument will be called as server cleanup
+    await delayForMs(1000);
     await server.destroy();
-  }, 30_000);
+    const loggedErrors = [...consoleError.mock.calls];
+    consoleError.mockRestore();
+
+    const { _source } = await db.get<{ ydoc: string }>({
+      index: 'ydocs',
+      id: documentName,
+    });
+    expect(_source.ydoc).toBe('stored-ydoc');
+    expect(onSynced).not.toHaveBeenCalled();
+    expect(loggedErrors).toContainEqual([
+      expect.stringContaining('[db] gave up reading'),
+      readError,
+    ]);
+
+    await db.delete({ index: 'ydocs', id: documentName });
+  });
 });
