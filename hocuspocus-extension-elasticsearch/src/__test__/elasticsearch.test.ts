@@ -73,7 +73,10 @@ describe('elasticsearch extension', () => {
     });
     const consoleError = jest.spyOn(console, 'error').mockImplementation();
 
-    const extension = new Elasticsearch({ elasticsearchOpts });
+    const extension = new Elasticsearch({
+      elasticsearchOpts,
+      fetchRetryDelayMs: 0,
+    });
     const server = await newHocuspocus({ extensions: [extension] });
     const readError = Object.assign(new Error('Service Unavailable'), {
       meta: { statusCode: 503 },

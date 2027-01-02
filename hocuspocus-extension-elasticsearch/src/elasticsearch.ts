@@ -7,7 +7,14 @@ import { Client, type ClientOptions } from '@elastic/elasticsearch';
 export interface ElasticsearchConfiguration extends DatabaseConfiguration {
   elasticsearchOpts?: ClientOptions;
   dbIndex?: string;
+  // A failed read refuses the connection (see `fetch`). Retry a few times first,
+  // so a short Elasticsearch hiccup does not drop the edits an open editor is
+  // making. These bound the wait before the connection is refused.
+  fetchRetries?: number;
+  fetchRetryDelayMs?: number;
 }
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class Elasticsearch extends Database {
   db?: Client;
@@ -16,25 +23,39 @@ export class Elasticsearch extends Database {
   configuration: ElasticsearchConfiguration = {
     fetch: async ({ documentName }) => {
       // console.log(`DB fetch ${documentName}`);
-      try {
-        /* istanbul ignore next */
-        const result = await this.db?.get<{ ydoc?: string }>({
-          index: this.dbIndex,
-          id: documentName,
-        });
-        const data = result?._source?.ydoc;
-        if (!data) return null;
+      const retries = this.configuration.fetchRetries ?? 3;
+      const retryDelayMs = this.configuration.fetchRetryDelayMs ?? 500;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          const result = await this.db?.get<{ ydoc?: string }>({
+            index: this.dbIndex,
+            id: documentName,
+          });
+          const data = result?._source?.ydoc;
+          if (!data) return null;
 
-        return Buffer.from(data, 'base64');
-      } catch (e) {
-        // console.log(JSON.stringify(e));
-        if (e?.meta?.statusCode === 404) return null;
+          return Buffer.from(data, 'base64');
+        } catch (e) {
+          // console.log(JSON.stringify(e));
+          if (e?.meta?.statusCode === 404) return null;
 
-        // Don't report a failed read as an empty document: the client would edit
-        // the empty document, and storing it would erase the existing content.
-        // Hocuspocus refuses the connection when this throws.
-        console.error('[db]', e);
-        throw e;
+          // Don't report a failed read as an empty document: the client would
+          // edit the empty document, and storing it would erase the existing
+          // content. Hocuspocus refuses the connection when this throws. Give a
+          // transient failure a few tries first, so a short outage does not drop
+          // what an open editor is typing.
+          if (attempt >= retries) {
+            console.error('[db]', e);
+            throw e;
+          }
+          console.warn(
+            `[db] read of ${documentName} failed, retrying (${
+              attempt + 1
+            }/${retries})`,
+            e?.message ?? e
+          );
+          await delay(retryDelayMs);
+        }
       }
     },
     store: async ({ documentName, state }) => {
