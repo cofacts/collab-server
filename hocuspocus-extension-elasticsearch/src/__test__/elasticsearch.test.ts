@@ -75,7 +75,8 @@ describe('elasticsearch extension', () => {
 
     const extension = new Elasticsearch({
       elasticsearchOpts,
-      fetchRetryDelayMs: 0,
+      fetchTimeoutMs: 300,
+      fetchRetryDelayMs: 100,
     });
     const server = await newHocuspocus({ extensions: [extension] });
     const readError = Object.assign(new Error('Service Unavailable'), {
@@ -109,7 +110,10 @@ describe('elasticsearch extension', () => {
     });
     expect(_source.ydoc).toBe('stored-ydoc');
     expect(onSynced).not.toHaveBeenCalled();
-    expect(loggedErrors).toContainEqual(['[db]', readError]);
+    expect(loggedErrors).toContainEqual([
+      expect.stringContaining('[db] gave up reading'),
+      readError,
+    ]);
 
     await db.delete({ index: 'ydocs', id: documentName });
   });

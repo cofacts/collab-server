@@ -7,10 +7,12 @@ import { Client, type ClientOptions } from '@elastic/elasticsearch';
 export interface ElasticsearchConfiguration extends DatabaseConfiguration {
   elasticsearchOpts?: ClientOptions;
   dbIndex?: string;
-  // A failed read refuses the connection (see `fetch`). Retry a few times first,
-  // so a short Elasticsearch hiccup does not drop the edits an open editor is
-  // making. These bound the wait before the connection is refused.
-  fetchRetries?: number;
+  // A failed read refuses the connection (see `fetch`), so it is retried until
+  // this limit, and a request still waiting then is aborted. Default: 10 seconds.
+  // Keep it well below the 30 seconds (`messageReconnectTimeout`) after which a
+  // Hocuspocus provider that hears nothing drops its connection and reconnects.
+  fetchTimeoutMs?: number;
+  // Wait between two tries. Default: 500 ms.
   fetchRetryDelayMs?: number;
 }
 
@@ -23,39 +25,51 @@ export class Elasticsearch extends Database {
   configuration: ElasticsearchConfiguration = {
     fetch: async ({ documentName }) => {
       // console.log(`DB fetch ${documentName}`);
-      const retries = this.configuration.fetchRetries ?? 3;
+      const timeoutMs = this.configuration.fetchTimeoutMs ?? 10000;
       const retryDelayMs = this.configuration.fetchRetryDelayMs ?? 500;
-      for (let attempt = 0; ; attempt += 1) {
-        try {
-          const result = await this.db?.get<{ ydoc?: string }>({
-            index: this.dbIndex,
-            id: documentName,
-          });
-          const data = result?._source?.ydoc;
-          if (!data) return null;
+      const deadline = Date.now() + timeoutMs;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        for (;;) {
+          try {
+            const result = await this.db?.get<{ ydoc?: string }>(
+              { index: this.dbIndex, id: documentName },
+              // Retries are done here, so the client must not add its own
+              { signal: controller.signal, maxRetries: 0 }
+            );
+            const data = result?._source?.ydoc;
+            if (!data) return null;
 
-          return Buffer.from(data, 'base64');
-        } catch (e) {
-          // console.log(JSON.stringify(e));
-          if (e?.meta?.statusCode === 404) return null;
+            return Buffer.from(data, 'base64');
+          } catch (e) {
+            // console.log(JSON.stringify(e));
+            if (e?.meta?.statusCode === 404) return null;
 
-          // Don't report a failed read as an empty document: the client would
-          // edit the empty document, and storing it would erase the existing
-          // content. Hocuspocus refuses the connection when this throws. Give a
-          // transient failure a few tries first, so a short outage does not drop
-          // what an open editor is typing.
-          if (attempt >= retries) {
-            console.error('[db]', e);
-            throw e;
+            // Don't report a failed read as an empty document: the client would
+            // edit the empty document, and storing it would erase the existing
+            // content. Hocuspocus refuses the connection when this throws. Keep
+            // trying until the limit first, so a short outage does not drop what
+            // an open editor is typing.
+            if (
+              controller.signal.aborted ||
+              Date.now() + retryDelayMs >= deadline
+            ) {
+              console.error(
+                `[db] gave up reading ${documentName} (limit: ${timeoutMs} ms)`,
+                e
+              );
+              throw e;
+            }
+            console.warn(
+              `[db] read of ${documentName} failed, retrying`,
+              e?.message ?? e
+            );
           }
-          console.warn(
-            `[db] read of ${documentName} failed, retrying (${
-              attempt + 1
-            }/${retries})`,
-            e?.message ?? e
-          );
           await delay(retryDelayMs);
         }
+      } finally {
+        clearTimeout(timer);
       }
     },
     store: async ({ documentName, state }) => {
