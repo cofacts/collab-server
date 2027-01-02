@@ -8,7 +8,8 @@ export interface ElasticsearchConfiguration extends DatabaseConfiguration {
   elasticsearchOpts?: ClientOptions;
   dbIndex?: string;
   // A failed read refuses the connection (see `fetch`), so it is retried until
-  // this limit, and a request still waiting then is aborted. Default: 10 seconds.
+  // this limit, and requests still waiting then are aborted. Default: 10 seconds.
+  // Another request is sent whenever 30% of it passes without an answer.
   // Keep it well below the 30 seconds (`messageReconnectTimeout`) after which a
   // Hocuspocus provider that hears nothing drops its connection and reconnects.
   fetchTimeoutMs?: number;
@@ -28,15 +29,33 @@ export class Elasticsearch extends Database {
       const timeoutMs = this.configuration.fetchTimeoutMs ?? 10000;
       const retryDelayMs = this.configuration.fetchRetryDelayMs ?? 500;
       const deadline = Date.now() + timeoutMs;
+      const resendMs = timeoutMs * 0.3;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const read = async () =>
+        this.db?.get<{ ydoc?: string }>(
+          { index: this.dbIndex, id: documentName },
+          // Retries are done here, so the client must not add its own
+          { signal: controller.signal, maxRetries: 0 }
+        );
       try {
         for (;;) {
+          let resendTimer: NodeJS.Timeout;
           try {
-            const result = await this.db?.get<{ ydoc?: string }>(
-              { index: this.dbIndex, id: documentName },
-              // Retries are done here, so the client must not add its own
-              { signal: controller.signal, maxRetries: 0 }
+            // A request can hang for good, for example when its connection died,
+            // so send another one when no answer comes. The earlier ones are kept
+            // in case Elasticsearch is just slow: the first answer is used.
+            const result = await new Promise<Awaited<ReturnType<typeof read>>>(
+              (resolve, reject) => {
+                const send = () => void read().then(resolve, reject);
+                send();
+                resendTimer = setInterval(() => {
+                  console.warn(
+                    `[db] no answer yet for ${documentName}, sending another read`
+                  );
+                  send();
+                }, resendMs);
+              }
             );
             const data = result?._source?.ydoc;
             if (!data) return null;
@@ -65,11 +84,15 @@ export class Elasticsearch extends Database {
               `[db] read of ${documentName} failed, retrying`,
               e?.message ?? e
             );
+          } finally {
+            clearInterval(resendTimer);
           }
           await delay(retryDelayMs);
         }
       } finally {
         clearTimeout(timer);
+        // Drop the requests that are still waiting
+        controller.abort();
       }
     },
     store: async ({ documentName, state }) => {

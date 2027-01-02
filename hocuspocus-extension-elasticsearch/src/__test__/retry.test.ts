@@ -12,9 +12,9 @@ const TIMEOUT_MS = 1000;
 const MAX_ELAPSED_MS = 4000;
 const RETRY_DELAY_MS = 50;
 
-type Reply = { status: number; body?: unknown } | 'hang';
+type Reply = { status: number; body?: unknown; delayMs?: number } | 'hang';
 
-const found: Reply = {
+const found = {
   status: 200,
   body: {
     found: true,
@@ -46,11 +46,13 @@ beforeEach(async () => {
     });
     const current = reply();
     if (current === 'hang') return;
-    res.writeHead(current.status, {
-      'X-Elastic-Product': 'Elasticsearch',
-      'Content-Type': 'application/json',
-    });
-    res.end(JSON.stringify(current.body ?? {}));
+    setTimeout(() => {
+      res.writeHead(current.status, {
+        'X-Elastic-Product': 'Elasticsearch',
+        'Content-Type': 'application/json',
+      });
+      res.end(JSON.stringify(current.body ?? {}));
+    }, current.delayMs ?? 0);
   });
   await new Promise<void>((resolve) =>
     server.listen(0, '127.0.0.1', () => resolve())
@@ -127,6 +129,35 @@ it('refuses at the limit when every read fails at once', async () => {
   expect(onUnhandledRejection).not.toHaveBeenCalled();
 });
 
+it('sends another read when one hangs, and returns the stored ydoc', async () => {
+  extension.configuration.fetchTimeoutMs = MAX_ELAPSED_MS;
+  // Every request that arrives before the first resend hangs
+  reply = () => (warn.mock.calls.length === 0 ? 'hang' : found);
+
+  const result = await fetchDoc();
+
+  expect(result?.toString()).toBe('hello');
+  expect(error).not.toHaveBeenCalled();
+
+  // The hanging request is not left open
+  await wait(RETRY_DELAY_MS * 3);
+  expect(abortedCount).toBe(1);
+  expect(onUnhandledRejection).not.toHaveBeenCalled();
+});
+
+it('keeps waiting for a slow read after sending another one', async () => {
+  extension.configuration.fetchTimeoutMs = MAX_ELAPSED_MS;
+  // Only the first request is answered, and only after another one was sent
+  reply = () =>
+    requestCount === 1 ? { ...found, delayMs: MAX_ELAPSED_MS / 2 } : 'hang';
+
+  const result = await fetchDoc();
+
+  expect(result?.toString()).toBe('hello');
+  expect(warn).toHaveBeenCalled();
+  expect(error).not.toHaveBeenCalled();
+});
+
 it('aborts a hanging read and refuses at the limit', async () => {
   reply = () => 'hang';
 
@@ -138,8 +169,12 @@ it('aborts a hanging read and refuses at the limit', async () => {
   expect(error).toHaveBeenCalledTimes(1);
 
   await wait(RETRY_DELAY_MS * 3);
-  expect(requestCount).toBe(1);
-  expect(abortedCount).toBe(1);
+  // Nothing is left open, and no more requests are sent
+  const countAfterRefusal = requestCount;
+  expect(countAfterRefusal).toBeGreaterThan(0);
+  expect(abortedCount).toBe(countAfterRefusal);
+  await wait(TIMEOUT_MS / 2);
+  expect(requestCount).toBe(countAfterRefusal);
   expect(onUnhandledRejection).not.toHaveBeenCalled();
 });
 
