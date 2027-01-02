@@ -47,7 +47,15 @@ export class Elasticsearch extends Database {
             // in case Elasticsearch is just slow: the first answer is used.
             const result = await new Promise<Awaited<ReturnType<typeof read>>>(
               (resolve, reject) => {
-                const send = () => void read().then(resolve, reject);
+                let waiting = 0;
+                const send = () => {
+                  waiting += 1;
+                  read().then(resolve, (e) => {
+                    waiting -= 1;
+                    // Another request may still be answered
+                    if (waiting === 0 || e?.meta?.statusCode === 404) reject(e);
+                  });
+                };
                 send();
                 resendTimer = setInterval(() => {
                   console.warn(

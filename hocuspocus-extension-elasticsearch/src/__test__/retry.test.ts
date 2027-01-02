@@ -158,6 +158,20 @@ it('keeps waiting for a slow read after sending another one', async () => {
   expect(error).not.toHaveBeenCalled();
 });
 
+it('keeps waiting for a slow read when another one fails', async () => {
+  extension.configuration.fetchTimeoutMs = MAX_ELAPSED_MS;
+  reply = () =>
+    requestCount === 1
+      ? { ...found, delayMs: MAX_ELAPSED_MS / 2 }
+      : { status: 429 };
+
+  const result = await fetchDoc();
+
+  expect(result?.toString()).toBe('hello');
+  expect(requestCount).toBeGreaterThan(1);
+  expect(error).not.toHaveBeenCalled();
+});
+
 it('aborts a hanging read and refuses at the limit', async () => {
   reply = () => 'hang';
 
